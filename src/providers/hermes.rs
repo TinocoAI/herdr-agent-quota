@@ -158,13 +158,24 @@ pub fn fetch_for_sessions(
 
     let mut out = Vec::new();
     let mut first_error = None;
+    // Every Anthropic session of this refresh shares one OAuth account, hence one
+    // quota. Fetch the usage once and reuse it: one request per session trips the
+    // usage endpoint's rate limit (HTTP 429) and leaves all but the first pane
+    // without a snapshot.
+    let mut anthropic_usage: Option<Value> = None;
     for (session_id, model, backend) in order {
         let session_label = if session_id.is_empty() {
             vec![]
         } else {
             vec![(session_id.clone(), model.clone())]
         };
-        match build_snapshot(backend, &model, &session_label, fetched_at_unix) {
+        match build_snapshot(
+            backend,
+            &model,
+            &session_label,
+            fetched_at_unix,
+            &mut anthropic_usage,
+        ) {
             Ok(snapshot) => out.push((session_id, snapshot)),
             Err(error) => {
                 // Hermes sessions can use different backends. A TLS/provider
@@ -194,6 +205,7 @@ fn build_snapshot(
     model: &str,
     session_label: &[(String, String)],
     fetched_at_unix: u64,
+    anthropic_usage: &mut Option<Value>,
 ) -> Result<ProviderSnapshot> {
     let mut snapshot = match backend {
         Backend::Codex => {
@@ -209,17 +221,20 @@ fn build_snapshot(
         }
         Backend::Anthropic => match anthropic_token() {
             Some(token) if !token.is_empty() => {
-                let agent = http_agent()?;
-                let response = agent
-                    .get(ANTHROPIC_USAGE_URL)
-                    .set("Authorization", &format!("Bearer {token}"))
-                    .set("Accept", "application/json")
-                    .set("anthropic-beta", "oauth-2025-04-20")
-                    .call()
-                    .map_err(|error| ProviderError::Request(http_error_status(&error)))?;
-                let value: Value = response
-                    .into_json()
-                    .context("decode Anthropic usage response")?;
+                let value = shared_usage(anthropic_usage, || {
+                    let agent = http_agent()?;
+                    let response = agent
+                        .get(ANTHROPIC_USAGE_URL)
+                        .set("Authorization", &format!("Bearer {token}"))
+                        .set("Accept", "application/json")
+                        .set("anthropic-beta", "oauth-2025-04-20")
+                        .call()
+                        .map_err(|error| ProviderError::Request(http_error_status(&error)))?;
+                    let value: Value = response
+                        .into_json()
+                        .context("decode Anthropic usage response")?;
+                    Ok(value)
+                })?;
                 let mut snap = parse_anthropic_usage(&value, fetched_at_unix)?;
                 snap.provider = Provider::Hermes;
                 snap
@@ -246,6 +261,17 @@ fn build_snapshot(
 
     stamp_session_model(&mut snapshot, backend, model, session_label);
     Ok(snapshot)
+}
+
+/// Return the usage response already fetched during this refresh, or fetch it
+/// once and remember it. A failed fetch is not remembered.
+fn shared_usage(cache: &mut Option<Value>, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    if let Some(value) = cache.as_ref() {
+        return Ok(value.clone());
+    }
+    let value = fetch()?;
+    *cache = Some(value.clone());
+    Ok(value)
 }
 
 fn stamp_session_model(
@@ -785,6 +811,27 @@ mod tests {
             unsafe { std::env::remove_var("HOME") };
         }
         assert_eq!(model.as_deref(), Some("gpt-5.6-terra"));
+    }
+
+    #[test]
+    fn usage_is_fetched_once_per_refresh_and_failures_are_not_cached() {
+        let mut cache = None;
+        let mut calls = 0;
+        let failed = shared_usage(&mut cache, || {
+            calls += 1;
+            anyhow::bail!("HTTP 429")
+        });
+        assert!(failed.is_err());
+        assert!(cache.is_none());
+        for _ in 0..3 {
+            let value = shared_usage(&mut cache, || {
+                calls += 1;
+                Ok(json!({"five_hour": {"utilization": 10.0}}))
+            })
+            .unwrap();
+            assert_eq!(value["five_hour"]["utilization"], 10.0);
+        }
+        assert_eq!(calls, 2);
     }
 
     #[test]
