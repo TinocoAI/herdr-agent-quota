@@ -282,19 +282,61 @@ fn stamp_session_model(
     }
 }
 
-/// Read `(session_id, model, backend)` for each known Hermes session from the
-/// live Hermes state database. Failures (missing db, lock, parse) are silently
-/// ignored so the caller can fall back to the config default.
-fn read_session_models(session_ids: &[String]) -> Vec<(String, String, Backend)> {
+/// Hermes state databases to search for a session: the default profile
+/// (`~/.hermes/state.db`) first, then every named profile
+/// (`~/.hermes/profiles/<name>/state.db`, sorted by name). Each Hermes profile
+/// keeps its own sessions, so a pane running `hermes -p <name>` is only
+/// present in that profile's database.
+fn hermes_state_dbs() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else {
         return vec![];
     };
-    let db_path = PathBuf::from(home).join(".hermes/state.db");
-    if !db_path.exists() {
-        return vec![];
+    let root = PathBuf::from(home).join(".hermes");
+    let mut dbs = vec![root.join("state.db")];
+    if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
+        let mut profiles: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path().join("state.db")))
+            .collect();
+        profiles.sort();
+        dbs.extend(profiles);
     }
+    dbs.retain(|db| db.exists());
+    dbs
+}
+
+/// Read `(session_id, model, backend)` for each known Hermes session from the
+/// live Hermes state databases (default profile and named profiles). Failures
+/// (missing db, lock, parse) are silently ignored so the caller can fall back
+/// to the config default. Output keeps the order of `session_ids`.
+fn read_session_models(session_ids: &[String]) -> Vec<(String, String, Backend)> {
+    let mut found: Vec<Option<(String, String, Backend)>> = vec![None; session_ids.len()];
+    for db_path in hermes_state_dbs() {
+        if found.iter().all(Option::is_some) {
+            break;
+        }
+        let pending: Vec<String> = session_ids
+            .iter()
+            .zip(&found)
+            .filter(|(_, hit)| hit.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for entry in read_session_models_from(&db_path, &pending) {
+            if let Some(index) = session_ids.iter().position(|id| *id == entry.0) {
+                if found[index].is_none() {
+                    found[index] = Some(entry);
+                }
+            }
+        }
+    }
+    found.into_iter().flatten().collect()
+}
+
+fn read_session_models_from(
+    db_path: &std::path::Path,
+    session_ids: &[String],
+) -> Vec<(String, String, Backend)> {
     let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &db_path,
+        db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
         return vec![];
@@ -743,6 +785,41 @@ mod tests {
             unsafe { std::env::remove_var("HOME") };
         }
         assert_eq!(model.as_deref(), Some("gpt-5.6-terra"));
+    }
+
+    #[test]
+    fn reads_active_model_from_a_named_profile_state_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let hermes = dir.path().join(".hermes");
+        let make_db = |path: &std::path::Path, id: &str, model: &str| {
+            std::fs::create_dir_all(path).unwrap();
+            let conn = rusqlite::Connection::open(path.join("state.db")).unwrap();
+            conn.execute(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, billing_provider TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, model, billing_provider) VALUES (?1, ?2, 'anthropic')",
+                [id, model],
+            )
+            .unwrap();
+        };
+        make_db(&hermes, "s-default", "claude-default");
+        make_db(&hermes.join("profiles/work"), "s-work", "claude-work");
+        let dbs = [
+            hermes.join("state.db"),
+            hermes.join("profiles/work/state.db"),
+        ];
+        // Pure lookup (no HOME mutation, safe under parallel tests): a session of a
+        // named profile is found only in that profile's database.
+        let ids = vec!["s-work".to_string(), "s-default".to_string()];
+        assert!(read_session_models_from(&dbs[0], &ids[..1]).is_empty());
+        let work = read_session_models_from(&dbs[1], &ids[..1]);
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].1, "claude-work");
+        let default = read_session_models_from(&dbs[0], &ids[1..]);
+        assert_eq!(default[0].1, "claude-default");
     }
 
     /// Live check against the real `~/.hermes/state.db`: a Codex session must

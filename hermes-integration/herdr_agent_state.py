@@ -4,6 +4,8 @@ and live inference provider / model / credit usage to the Herdr sidebar.
 
 # HERDR_INTEGRATION_ID=hermes
 # HERDR_INTEGRATION_VERSION=5
+# Local patch: profile-aware (config/.env/model/breadcrumbs resolved from the Hermes
+# profile the session runs FOR, never silently from the default profile).
 
 from __future__ import annotations
 
@@ -36,10 +38,58 @@ _CODEX_TTL = 60.0
 _codex_cache = [0.0, {}]  # [timestamp, result_dict]
 
 
+def _default_root() -> str:
+    return os.path.join(os.path.expanduser("~"), ".hermes")
+
+
+def _process_home() -> str:
+    """Hermes home of THIS process (the launch profile; the gateway's is the default)."""
+    return (os.environ.get("HERMES_HOME") or "").strip() or _default_root()
+
+
+def _hermes_home() -> str:
+    """Hermes home of the profile the current session runs FOR.
+
+    One gateway serves every profile (``gateway.multiplex_profiles``), so the process
+    environment names the launch profile only. ``hermes_constants.get_hermes_home()``
+    honours the context-local scope bound for a routed turn; fall back to the process
+    home when Hermes internals are unavailable (standalone import).
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        return str(get_hermes_home())
+    except Exception:
+        return _process_home()
+
+
+def _same_home(a: str, b: str) -> bool:
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except Exception:
+        return a == b
+
+
+def _env_is_this_profile() -> bool:
+    """True when os.environ belongs to the session's profile (not a multiplexed turn)."""
+    return _same_home(_hermes_home(), _process_home())
+
+
+def _profile_name() -> str:
+    home = os.path.realpath(_hermes_home())
+    root = os.path.realpath(_default_root())
+    if home == root:
+        return "default"
+    if os.path.dirname(home) == os.path.join(root, "profiles"):
+        return os.path.basename(home)
+    return "custom"
+
+
 def _log(msg: str) -> None:
     """Append failures to ~/.hermes/logs/herdr-agent-state.log (hooks are otherwise silent)."""
     try:
-        path = os.path.join(os.path.expanduser("~"), ".hermes", "logs", "herdr-agent-state.log")
+        msg = f"profile={_profile_name()} {msg}"
+        path = os.path.join(_default_root(), "logs", "herdr-agent-state.log")
         if os.path.exists(path) and os.path.getsize(path) > 512_000:
             os.replace(path, path + ".1")
         with open(path, "a", encoding="utf-8") as fh:
@@ -55,9 +105,24 @@ import contextvars as _cv
 
 # Session id of the hook currently running (gateway runs many sessions concurrently).
 _CURRENT_SESSION: "_cv.ContextVar[str | None]" = _cv.ContextVar("herdr_current_session", default=None)
-_HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(os.path.expanduser("~"), ".hermes")
-_REGISTRY_DIR = os.path.join(_HERMES_HOME, "cache", "herdr-clients")
-_BREADCRUMB_DIR = os.path.join(_HERMES_HOME, "terminal-sessions")
+
+
+def _registry_dir(home: str | None = None) -> str:
+    return os.path.join(home or _hermes_home(), "cache", "herdr-clients")
+
+
+def _breadcrumb_dir(home: str | None = None) -> str:
+    return os.path.join(home or _hermes_home(), "terminal-sessions")
+
+
+def _lookup_homes() -> list[str]:
+    """Homes searched for tty breadcrumbs/client registry: the session's profile first,
+    then the process home. Only pane routing (HERDR_*) is read from them, never config."""
+    homes: list[str] = []
+    for h in (_hermes_home(), _process_home()):
+        if not any(_same_home(h, x) for x in homes):
+            homes.append(h)
+    return homes
 
 
 def _tty_key() -> str | None:
@@ -82,13 +147,15 @@ def _register_client() -> None:
     if not key:
         return
     try:
-        os.makedirs(_REGISTRY_DIR, exist_ok=True)
+        reg_dir = _registry_dir()
+        os.makedirs(reg_dir, exist_ok=True)
         data = {k: os.environ[k] for k in _HERDR_VARS if os.environ.get(k)}
         data["pid"] = os.getpid()
-        tmp = os.path.join(_REGISTRY_DIR, f".{key}.{os.getpid()}")
+        data["profile"] = _profile_name()
+        tmp = os.path.join(reg_dir, f".{key}.{os.getpid()}")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
-        os.replace(tmp, os.path.join(_REGISTRY_DIR, key))
+        os.replace(tmp, os.path.join(reg_dir, key))
     except Exception:
         pass
 
@@ -105,11 +172,20 @@ def _pid_alive(pid) -> bool:
 
 def _env_from_breadcrumbs(session_id: str) -> dict | None:
     """Pane env of the live client currently showing ``session_id`` (newest breadcrumb wins)."""
+    for home in _lookup_homes():
+        env = _env_from_breadcrumbs_in(home, session_id)
+        if env:
+            return env
+    return None
+
+
+def _env_from_breadcrumbs_in(home: str, session_id: str) -> dict | None:
+    crumb_dir, reg_dir = _breadcrumb_dir(home), _registry_dir(home)
     try:
         crumbs = []
-        for name in os.listdir(_BREADCRUMB_DIR):
+        for name in os.listdir(crumb_dir):
             try:
-                with open(os.path.join(_BREADCRUMB_DIR, name), "r", encoding="utf-8") as fh:
+                with open(os.path.join(crumb_dir, name), "r", encoding="utf-8") as fh:
                     d = json.load(fh)
             except Exception:
                 continue
@@ -117,7 +193,7 @@ def _env_from_breadcrumbs(session_id: str) -> dict | None:
                 crumbs.append((float(d.get("ts") or 0), name))
         for _ts, name in sorted(crumbs, reverse=True):
             try:
-                with open(os.path.join(_REGISTRY_DIR, name), "r", encoding="utf-8") as fh:
+                with open(os.path.join(reg_dir, name), "r", encoding="utf-8") as fh:
                     reg = json.load(fh)
             except Exception:
                 continue
@@ -190,21 +266,25 @@ def _load_env_file(path: str) -> dict[str, str]:
 
 
 def _openrouter_key() -> str | None:
-    key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    # The session profile's own .env wins; os.environ is only trusted when it belongs
+    # to that same profile (in the multiplexed gateway it is the default profile's).
+    env = _load_env_file(os.path.join(_hermes_home(), ".env"))
+    key = (env.get("OPENROUTER_API_KEY") or "").strip().strip("'\"")
     if key:
         return key
-    env = _load_env_file(os.path.join(os.path.expanduser("~"), ".hermes", ".env"))
-    return (env.get("OPENROUTER_API_KEY") or "").strip() or None
+    if _env_is_this_profile():
+        return (os.environ.get("OPENROUTER_API_KEY") or "").strip() or None
+    return None
 
 
 def _model_label() -> str:
     """Exact model id the Hermes agent is running on (e.g. tencent/hy3)."""
-    model = (os.environ.get("HERMES_INFERENCE_MODEL") or "").strip()
+    model = (os.environ.get("HERMES_INFERENCE_MODEL") or "").strip() if _env_is_this_profile() else ""
     if model:
         return model
-    # Read default model from config.yaml without requiring PyYAML.
+    # Read the session profile's default model from its config.yaml without requiring PyYAML.
     try:
-        cfg_path = os.path.join(os.path.expanduser("~"), ".hermes", "config.yaml")
+        cfg_path = os.path.join(_hermes_home(), "config.yaml")
         with open(cfg_path, "r", encoding="utf-8") as fh:
             text = fh.read()
         # Locate the model: block and grab the first non-empty `model:` line.
@@ -446,7 +526,22 @@ def _quota_plugin_installed() -> bool:
     return bool(_glob.glob(pattern))
 
 
+def _report_profile(pane_id: str) -> None:
+    """Publish the Hermes profile of this session (``hermes_profile`` token). Independent of
+    the quota_* rows, which the Rust herdr-agent-quota plugin owns when installed."""
+    cmd = [_herdr_bin(), "pane", "report-metadata", pane_id, "--source", _SOURCE, "--agent", _AGENT,
+           "--token", f"hermes_profile={_profile_name()}", "--seq", str(time.time_ns())]
+    try:
+        r = subprocess.run(cmd, check=False, timeout=2, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, env=_herdr_subprocess_env())
+        if r.returncode:
+            _log(f"report-profile rc={r.returncode} {(r.stderr or b'')[:300]!r}")
+    except Exception as exc:
+        _log(f"report-profile exc={exc!r}")
+
+
 def _report_metadata(pane_id: str, model: str | None = None) -> None:
+    _report_profile(pane_id)
     if _quota_plugin_installed():
         return
     tokens = _build_tokens(model)
@@ -547,8 +642,8 @@ def _report_session(start_source: str, **kwargs) -> None:
     # Diagnostic: record what the hook actually receives so we can verify
     # model changes made via /model inside a live Hermes session.
     try:
-        with open(os.path.join(os.path.expanduser("~"), ".hermes", "plugin_model_trace.log"), "a", encoding="utf-8") as _fh:
-            _fh.write(f"{time.time():.0f} src={start_source} model={kwargs.get('model')!r} agent_model={_model_label()}\n")
+        with open(os.path.join(_default_root(), "plugin_model_trace.log"), "a", encoding="utf-8") as _fh:
+            _fh.write(f"{time.time():.0f} profile={_profile_name()} src={start_source} model={kwargs.get('model')!r} agent_model={_model_label()}\n")
     except Exception:
         pass
     # `pre_llm_call` passes `model=agent.model`, which reflects any model
