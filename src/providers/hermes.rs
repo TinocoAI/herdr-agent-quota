@@ -4,9 +4,10 @@ use crate::providers::codex;
 use crate::providers::ProviderError;
 use anyhow::{Context, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -158,11 +159,13 @@ pub fn fetch_for_sessions(
 
     let mut out = Vec::new();
     let mut first_error = None;
-    // Every Anthropic session of this refresh shares one OAuth account, hence one
-    // quota. Fetch the usage once and reuse it: one request per session trips the
-    // usage endpoint's rate limit (HTTP 429) and leaves all but the first pane
-    // without a snapshot.
-    let mut anthropic_usage: Option<Value> = None;
+    // Sessions that authenticate with the SAME Anthropic credential share one
+    // quota, so their usage is fetched once per refresh and reused: one request
+    // per session trips the usage endpoint's rate limit (HTTP 429) and leaves
+    // all but the first pane without a snapshot. The cache is keyed by the
+    // credential itself, so sessions on different accounts never share values.
+    let mut anthropic_usage: HashMap<String, Value> = HashMap::new();
+    let session_homes = locate_session_homes(session_ids);
     for (session_id, model, backend) in order {
         let session_label = if session_id.is_empty() {
             vec![]
@@ -174,6 +177,7 @@ pub fn fetch_for_sessions(
             &model,
             &session_label,
             fetched_at_unix,
+            session_homes.get(&session_id).map(PathBuf::as_path),
             &mut anthropic_usage,
         ) {
             Ok(snapshot) => out.push((session_id, snapshot)),
@@ -205,7 +209,8 @@ fn build_snapshot(
     model: &str,
     session_label: &[(String, String)],
     fetched_at_unix: u64,
-    anthropic_usage: &mut Option<Value>,
+    session_home: Option<&Path>,
+    anthropic_usage: &mut HashMap<String, Value>,
 ) -> Result<ProviderSnapshot> {
     let mut snapshot = match backend {
         Backend::Codex => {
@@ -219,9 +224,9 @@ fn build_snapshot(
             snap.account_id = None;
             snap
         }
-        Backend::Anthropic => match anthropic_token() {
+        Backend::Anthropic => match anthropic_token(session_home) {
             Some(token) if !token.is_empty() => {
-                let value = shared_usage(anthropic_usage, || {
+                let value = shared_usage(anthropic_usage, &token, || {
                     let agent = http_agent()?;
                     let response = agent
                         .get(ANTHROPIC_USAGE_URL)
@@ -263,14 +268,19 @@ fn build_snapshot(
     Ok(snapshot)
 }
 
-/// Return the usage response already fetched during this refresh, or fetch it
-/// once and remember it. A failed fetch is not remembered.
-fn shared_usage(cache: &mut Option<Value>, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    if let Some(value) = cache.as_ref() {
+/// Return the usage response already fetched during this refresh for this exact
+/// `credential`, or fetch it once and remember it. Responses are never shared
+/// across credentials, and a failed fetch is not remembered.
+fn shared_usage(
+    cache: &mut HashMap<String, Value>,
+    credential: &str,
+    fetch: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    if let Some(value) = cache.get(credential) {
         return Ok(value.clone());
     }
     let value = fetch()?;
-    *cache = Some(value.clone());
+    cache.insert(credential.to_string(), value.clone());
     Ok(value)
 }
 
@@ -328,6 +338,42 @@ fn hermes_state_dbs() -> Vec<PathBuf> {
     }
     dbs.retain(|db| db.exists());
     dbs
+}
+
+/// Hermes home (default or `profiles/<name>`) whose state database holds each
+/// session. A session's credentials are resolved from that home.
+fn locate_session_homes(session_ids: &[String]) -> HashMap<String, PathBuf> {
+    locate_session_homes_in(&hermes_state_dbs(), session_ids)
+}
+
+fn locate_session_homes_in(dbs: &[PathBuf], session_ids: &[String]) -> HashMap<String, PathBuf> {
+    let mut homes = HashMap::new();
+    for db_path in dbs {
+        let Some(home) = db_path.parent() else {
+            continue;
+        };
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        for session_id in session_ids {
+            if homes.contains_key(session_id) {
+                continue;
+            }
+            let present: Result<i64, _> = conn.query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1",
+                [session_id.as_str()],
+                |row| row.get(0),
+            );
+            if present.is_ok() {
+                homes.insert(session_id.clone(), home.to_path_buf());
+            }
+        }
+    }
+    homes
 }
 
 /// Read `(session_id, model, backend)` for each known Hermes session from the
@@ -508,21 +554,43 @@ fn is_anthropic_model(model: &str) -> bool {
 /// Claude Code credential file (that refresh flow is out of scope for a
 /// read-only sidebar fetch): env vars first, then the Hermes credential pool
 /// in `~/.hermes/auth.json`.
-fn anthropic_token() -> Option<String> {
+fn anthropic_token(session_home: Option<&Path>) -> Option<String> {
+    let root = PathBuf::from(std::env::var_os("HOME")?).join(".hermes");
+    resolve_anthropic_token(|name| std::env::var(name).ok(), session_home, &root)
+}
+
+/// Credential a session of `session_home` authenticates with: the process
+/// environment first, then that home's own Anthropic login, and only when the
+/// home has no Anthropic login of its own the default profile's (Hermes shares
+/// the default profile's logins with profiles created without
+/// `--isolated-auth`). A profile with its own login never reports another
+/// profile's account.
+fn resolve_anthropic_token(
+    env: impl Fn(&str) -> Option<String>,
+    session_home: Option<&Path>,
+    root: &Path,
+) -> Option<String> {
     for var in [
         "ANTHROPIC_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY",
     ] {
-        if let Ok(value) = std::env::var(var) {
+        if let Some(value) = env(var) {
             let value = value.trim().to_string();
             if !value.is_empty() {
                 return Some(value);
             }
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let auth_path = PathBuf::from(home).join(".hermes/auth.json");
+    if let Some(home) = session_home {
+        if let Some(token) = pooled_anthropic_oauth_token(&home.join("auth.json")) {
+            return Some(token);
+        }
+    }
+    pooled_anthropic_oauth_token(&root.join("auth.json"))
+}
+
+fn pooled_anthropic_oauth_token(auth_path: &Path) -> Option<String> {
     let contents = std::fs::read_to_string(auth_path).ok()?;
     let value: Value = serde_json::from_str(&contents).ok()?;
     let entries = value.get("credential_pool")?.get("anthropic")?.as_array()?;
@@ -814,17 +882,17 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_fetched_once_per_refresh_and_failures_are_not_cached() {
-        let mut cache = None;
+    fn usage_is_fetched_once_per_credential_and_failures_are_not_cached() {
+        let mut cache = HashMap::new();
         let mut calls = 0;
-        let failed = shared_usage(&mut cache, || {
+        let failed = shared_usage(&mut cache, "token-a", || {
             calls += 1;
             anyhow::bail!("HTTP 429")
         });
         assert!(failed.is_err());
-        assert!(cache.is_none());
+        assert!(cache.is_empty());
         for _ in 0..3 {
-            let value = shared_usage(&mut cache, || {
+            let value = shared_usage(&mut cache, "token-a", || {
                 calls += 1;
                 Ok(json!({"five_hour": {"utilization": 10.0}}))
             })
@@ -832,6 +900,113 @@ mod tests {
             assert_eq!(value["five_hour"]["utilization"], 10.0);
         }
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn usage_is_never_shared_between_different_credentials() {
+        let mut cache = HashMap::new();
+        let mut calls = 0;
+        let a = shared_usage(&mut cache, "token-a", || {
+            calls += 1;
+            Ok(json!({"five_hour": {"utilization": 10.0}}))
+        })
+        .unwrap();
+        let b = shared_usage(&mut cache, "token-b", || {
+            calls += 1;
+            Ok(json!({"five_hour": {"utilization": 90.0}}))
+        })
+        .unwrap();
+        let a_again = shared_usage(&mut cache, "token-a", || {
+            calls += 1;
+            Ok(json!({"five_hour": {"utilization": 55.0}}))
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(a["five_hour"]["utilization"], 10.0);
+        assert_eq!(b["five_hour"]["utilization"], 90.0);
+        assert_eq!(a_again, a);
+        // A failure for one credential neither poisons nor borrows the other's value.
+        let c = shared_usage(&mut cache, "token-c", || anyhow::bail!("HTTP 401"));
+        assert!(c.is_err());
+        assert_eq!(cache.len(), 2);
+    }
+
+    fn write_auth(home: &Path, entries: Value) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(
+            home.join("auth.json"),
+            json!({"credential_pool": {"anthropic": entries}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn each_profile_resolves_its_own_anthropic_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".hermes");
+        let own = root.join("profiles/own-login");
+        let shared = root.join("profiles/shared-login");
+        let no_file = root.join("profiles/no-auth-file");
+        write_auth(
+            &root,
+            json!([{"auth_type": "api_key"}, {"auth_type": "oauth", "access_token": "root-oauth"}]),
+        );
+        write_auth(
+            &own,
+            json!([{"auth_type": "oauth", "access_token": "own-oauth"}]),
+        );
+        write_auth(&shared, json!([]));
+        std::fs::create_dir_all(&no_file).unwrap();
+        let no_env = |_: &str| None;
+
+        let resolve = |home: Option<&Path>| resolve_anthropic_token(no_env, home, &root);
+        assert_eq!(resolve(Some(&root)).as_deref(), Some("root-oauth"));
+        assert_eq!(resolve(Some(&own)).as_deref(), Some("own-oauth"));
+        // Profiles without an Anthropic login of their own use the shared default login.
+        assert_eq!(resolve(Some(&shared)).as_deref(), Some("root-oauth"));
+        assert_eq!(resolve(Some(&no_file)).as_deref(), Some("root-oauth"));
+        assert_eq!(resolve(None).as_deref(), Some("root-oauth"));
+        // Different accounts therefore key different cache entries.
+        assert_ne!(resolve(Some(&own)), resolve(Some(&shared)));
+        // An explicit process-level token still wins, as before.
+        let env = |name: &str| (name == "ANTHROPIC_TOKEN").then(|| "env-token".to_string());
+        assert_eq!(
+            resolve_anthropic_token(env, Some(&own), &root).as_deref(),
+            Some("env-token")
+        );
+    }
+
+    #[test]
+    fn locates_the_home_of_each_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let hermes = dir.path().join(".hermes");
+        for (home, id) in [
+            (hermes.clone(), "s-default"),
+            (hermes.join("profiles/work"), "s-work"),
+        ] {
+            std::fs::create_dir_all(&home).unwrap();
+            let conn = rusqlite::Connection::open(home.join("state.db")).unwrap();
+            conn.execute(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO sessions (id, model) VALUES (?1, 'm')", [id])
+                .unwrap();
+        }
+        let dbs = [
+            hermes.join("state.db"),
+            hermes.join("profiles/work/state.db"),
+        ];
+        let ids = [
+            "s-work".to_string(),
+            "s-default".to_string(),
+            "s-missing".to_string(),
+        ];
+        let homes = locate_session_homes_in(&dbs, &ids);
+        assert_eq!(homes.get("s-work"), Some(&hermes.join("profiles/work")));
+        assert_eq!(homes.get("s-default"), Some(&hermes));
+        assert!(!homes.contains_key("s-missing"));
     }
 
     #[test]
